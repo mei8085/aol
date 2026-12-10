@@ -7,16 +7,83 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 )
 
 var (
-	ErrCorrupt  = errors.New("log corrupt")
-	ErrClosed   = errors.New("log closed")
-	ErrNotFound = errors.New("not found")
-	ErrEOF      = errors.New("end of file reached")
+	ErrCorrupt    = errors.New("log corrupt")
+	ErrClosed     = errors.New("log closed")
+	ErrNotFound   = errors.New("not found")
+	ErrEOF        = errors.New("end of file reached")
+	ErrSegmentGap = errors.New("log segment gap")
 )
+
+// SegmentGapError reports a break in the sequence of segment files that was
+// discovered while opening a log. Because the log is append-only, records are
+// ordered by (segment, index). If a segment is missing, any records stored
+// after the gap do not continue the sequence that started before it, so the
+// log must not be replayed as if they were contiguous.
+//
+// The error identifies the missing range and the position of the last record
+// that can be replayed from the start of the log without crossing the gap.
+type SegmentGapError struct {
+	// Path is the directory of the log that failed to open.
+	Path string
+	// MissingFirst and MissingLast are the inclusive bounds of the missing
+	// segment range.
+	MissingFirst uint64
+	MissingLast  uint64
+	// LastSegment is the index of the last segment that is contiguous with
+	// the start of the log. It is 0 when the log starts with a gap and no
+	// records before the gap are recoverable.
+	LastSegment uint64
+	// LastSegmentEntries is the number of entries contained in LastSegment.
+	// Records 0 through LastSegmentEntries-1 of that segment are recoverable.
+	LastSegmentEntries uint64
+}
+
+func (e *SegmentGapError) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "aol: log segment gap in %q: missing ", e.Path)
+	if e.MissingFirst == e.MissingLast {
+		fmt.Fprintf(&b, "segment %d (file %s)", e.MissingFirst, segmentName(e.MissingFirst))
+	} else {
+		fmt.Fprintf(&b, "segments %d..%d (files %s..%s)", e.MissingFirst,
+			e.MissingLast, segmentName(e.MissingFirst), segmentName(e.MissingLast))
+	}
+	if e.LastSegment == 0 {
+		b.WriteString("; no contiguous records are recoverable before the gap")
+	} else if e.LastSegmentEntries == 0 {
+		fmt.Fprintf(&b, "; last contiguous recoverable position: segment %d is empty (next entry index 0)",
+			e.LastSegment)
+	} else {
+		fmt.Fprintf(&b, "; last contiguous recoverable position: segment %d entries 0..%d (next entry index %d)",
+			e.LastSegment, e.LastSegmentEntries-1, e.LastSegmentEntries)
+	}
+	b.WriteString("; records after the gap are not a continuation of the log")
+	return b.String()
+}
+
+// Unwrap allows errors.Is(err, ErrSegmentGap).
+func (e *SegmentGapError) Unwrap() error {
+	return ErrSegmentGap
+}
+
+// MissingRange returns the inclusive bounds of the missing segment range.
+func (e *SegmentGapError) MissingRange() (first, last uint64) {
+	return e.MissingFirst, e.MissingLast
+}
+
+// LastContiguous returns the last position that can be replayed without
+// crossing the gap. segment is 0 when no records are recoverable. Otherwise
+// entries records of that segment (indexes 0..entries-1) are recoverable, and
+// entries is also the index the next record would have had.
+func (e *SegmentGapError) LastContiguous() (segment, entries uint64) {
+	return e.LastSegment, e.LastSegmentEntries
+}
 
 type Options struct {
 	// NoSync disables fsync after writes. This is less durable and puts the
@@ -121,6 +188,10 @@ func (l *Log) load() error {
 		}
 	}
 
+	sort.Slice(l.segments, func(i, j int) bool {
+		return l.segments[i].index < l.segments[j].index
+	})
+
 	if len(l.segments) == 0 {
 		// Create a new log
 		l.segments = append(l.segments, &segment{
@@ -128,6 +199,14 @@ func (l *Log) load() error {
 			path:  filepath.Join(l.path, segmentName(1)),
 		})
 		l.sfile, err = os.OpenFile(l.segments[0].path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, l.opts.FilePerms)
+		return err
+	}
+
+	// The log is only valid if it is contiguous from segment 1 onwards. A
+	// missing segment means everything after it belongs to a different part
+	// of the sequence and must not be replayed as a continuation. Detect the
+	// gap before opening any handle so a failure leaves no descriptor open.
+	if err := l.checkSegmentContinuity(); err != nil {
 		return err
 	}
 
@@ -139,15 +218,79 @@ func (l *Log) load() error {
 	}
 
 	if _, err := l.sfile.Seek(0, 2); err != nil {
+		l.sfile.Close()
+		l.sfile = nil
 		return err
 	}
 
 	// Load the last segment entries
 	if err := l.loadSegmentEntries(lseg); err != nil {
+		l.sfile.Close()
+		l.sfile = nil
 		return err
 	}
 
 	return nil
+}
+
+// checkSegmentContinuity verifies that the segment files start at segment 1
+// and have no holes. l.segments must already be sorted by index. The first
+// gap encountered is reported; everything after it is not a continuation of
+// the records before it.
+func (l *Log) checkSegmentContinuity() error {
+	prev := l.segments[0]
+	if prev.index > 1 {
+		// The log itself starts after a gap; no records before it exist in
+		// this directory, so nothing is recoverable.
+		return &SegmentGapError{
+			Path:         l.path,
+			MissingFirst: 1,
+			MissingLast:  prev.index - 1,
+		}
+	}
+	for _, s := range l.segments[1:] {
+		if s.index <= prev.index {
+			// Names are unique on disk, so this indicates an inconsistent
+			// directory listing rather than a real append-only log.
+			return ErrCorrupt
+		}
+		if s.index != prev.index+1 {
+			entries, err := countSegmentEntries(prev.path)
+			if err != nil {
+				return err
+			}
+			return &SegmentGapError{
+				Path:               l.path,
+				MissingFirst:       prev.index + 1,
+				MissingLast:        s.index - 1,
+				LastSegment:        prev.index,
+				LastSegmentEntries: entries,
+			}
+		}
+		prev = s
+	}
+	return nil
+}
+
+// countSegmentEntries returns the number of complete entries stored in the
+// segment file at path. A trailing partial entry left behind by an unclean
+// shutdown is not counted; the entries before it are unaffected because the
+// log is append-only.
+func countSegmentEntries(path string) (uint64, error) {
+	data, err := ioutil.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	var count uint64
+	for len(data) > 0 {
+		n, err := loadNextBinaryEntry(data)
+		if err != nil {
+			break
+		}
+		data = data[n:]
+		count++
+	}
+	return count, nil
 }
 
 func segmentName(index uint64) string {
@@ -363,11 +506,26 @@ func (l *Log) loadSegment(index uint64) (*segment, error) {
 	// check the last segment first.
 	lseg := l.segments[len(l.segments)-1]
 	if index >= lseg.index {
+		if index != lseg.index {
+			// Never fall through to the tail for a segment index that does
+			// not exist; that would replay the tail's records as if they
+			// belonged to the requested (missing) segment.
+			return nil, ErrNotFound
+		}
 		return lseg, nil
 	}
 	// find in the segment array
 	idx := l.findSegment(index)
+	if idx < 0 {
+		return nil, ErrNotFound
+	}
 	s := l.segments[idx]
+	if s.index != index {
+		// The requested segment does not exist. Do not substitute the
+		// closest earlier segment; its records are not a continuation of
+		// the requested position.
+		return nil, ErrNotFound
+	}
 	if len(s.cpos) == 0 {
 		// load the entries from cache
 		if err := l.loadSegmentEntries(s); err != nil {
