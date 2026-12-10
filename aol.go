@@ -55,6 +55,7 @@ type Log struct {
 	segments []*segment // all known log segments
 	sfile    *os.File   // tail segment file handle
 	wbatch   Batch      // reusable write batch
+	lock     *dirLock   // exclusive write-ownership lock for path
 
 	opts    Options
 	closed  bool
@@ -89,7 +90,27 @@ func Open(path string, opts *Options) (*Log, error) {
 	if err := os.MkdirAll(path, l.opts.DirPerms); err != nil {
 		return nil, err
 	}
+
+	// Claim exclusive write ownership of the directory before touching any
+	// segment. This makes a competing Open fail fast with ErrLocked instead
+	// of both writers appending to the same segments. The lock is released
+	// by Close or by process exit; a failed Open must release it here so it
+	// never leaves a resource that blocks a later opener.
+	lk, err := acquireDirLock(path, l.opts.FilePerms)
+	if err != nil {
+		return nil, err
+	}
+	l.lock = lk
+
 	if err := l.load(); err != nil {
+		// Open returns a nil Log on error, so release every handle acquired
+		// during loading; otherwise the failed attempt could leak a segment
+		// descriptor or the ownership lock.
+		if l.sfile != nil {
+			_ = l.sfile.Close()
+			l.sfile = nil
+		}
+		_ = l.lock.release()
 		return nil, err
 	}
 	return l, nil
@@ -133,6 +154,15 @@ func (l *Log) load() error {
 
 	// Open the last segment for appending
 	lseg := l.segments[len(l.segments)-1]
+
+	// A writer that died while an append was in flight (for example SIGKILL)
+	// can leave a partial final frame in the tail segment. Those bytes belong
+	// to a record that never received a successful acknowledgement, so trim the
+	// fragment and let the new owner continue from the last complete entry.
+	if err := recoverTornTail(lseg.path); err != nil {
+		return err
+	}
+
 	l.sfile, err = os.OpenFile(lseg.path, os.O_WRONLY, l.opts.FilePerms)
 	if err != nil {
 		return err
@@ -163,17 +193,29 @@ func (l *Log) Close() error {
 		}
 		return ErrClosed
 	}
-	if err := l.sfile.Sync(); err != nil {
-		return err
+
+	// Always tear down the tail handle and the ownership lock, even when
+	// durability/close operations fail, so the directory is released for
+	// the next writer.
+	var closeErr error
+	if l.sfile != nil {
+		if err := l.sfile.Sync(); err != nil {
+			closeErr = err
+		}
+		if err := l.sfile.Close(); err != nil && closeErr == nil {
+			closeErr = err
+		}
+		l.sfile = nil
 	}
-	if err := l.sfile.Close(); err != nil {
-		return err
+	if err := l.lock.release(); err != nil && closeErr == nil {
+		closeErr = err
 	}
+
 	l.closed = true
 	if l.corrupt {
 		return ErrCorrupt
 	}
-	return nil
+	return closeErr
 }
 
 func (l *Log) Write(data []byte) error {
@@ -357,6 +399,46 @@ func loadNextBinaryEntry(data []byte) (n int, err error) {
 		return 0, ErrCorrupt
 	}
 	return n + int(size), nil
+}
+
+// recoverTornTail trims a truncated final entry frame from the tail segment at
+// path. A segment consisting only of complete frames is left untouched. A
+// non-empty segment whose leading bytes cannot start a valid frame is genuine
+// corruption and is reported instead of being truncated away.
+func recoverTornTail(path string) error {
+	data, err := ioutil.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	valid := completeEntryPrefixLen(data)
+	switch {
+	case valid == len(data):
+		return nil
+	case valid == 0:
+		return ErrCorrupt
+	default:
+		return os.Truncate(path, int64(valid))
+	}
+}
+
+// completeEntryPrefixLen returns the byte length of the longest prefix of data
+// made up entirely of complete length-prefixed entry frames. Any trailing
+// partial frame is excluded.
+func completeEntryPrefixLen(data []byte) int {
+	pos := 0
+	for len(data) > 0 {
+		size, n := binary.Uvarint(data)
+		if n <= 0 {
+			break
+		}
+		if uint64(len(data)-n) < size {
+			break
+		}
+		frame := n + int(size)
+		pos += frame
+		data = data[frame:]
+	}
+	return pos
 }
 
 func (l *Log) loadSegment(index uint64) (*segment, error) {
