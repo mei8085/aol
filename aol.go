@@ -257,7 +257,9 @@ func (l *Log) WriteBatch(b *Batch) error {
 	} else if l.closed {
 		return ErrClosed
 	}
-	if len(b.datas) == 0 {
+	if len(b.entries) == 0 {
+		// A batch with no records is a no-op: it must not create a new log
+		// position or touch the existing segments.
 		return nil
 	}
 	return l.writeBatch(b)
